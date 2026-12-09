@@ -14,6 +14,19 @@ present via a learned missing-modality token.
 > [`PHASE3_MRI_SUMMARY.md`](PHASE3_MRI_SUMMARY.md) ·
 > [`FUSION_SUMMARY.md`](FUSION_SUMMARY.md)
 
+## Run the demo
+
+From the repository root in a Python virtual environment:
+
+```bash
+python -m pip install "gradio>=6,<7"
+python demo_app.py
+```
+
+Open the local URL printed in the terminal. **Recorded examples** works in a
+fresh clone. For live predictions on uploads, install the inference dependencies
+and supply the trained checkpoints listed in the [demo guide](DEMO_GUIDE.md).
+
 ---
 
 ## 0. The hard constraint
