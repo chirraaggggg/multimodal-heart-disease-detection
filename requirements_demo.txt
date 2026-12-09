@@ -2,4 +2,4 @@
 -r requirements.txt
 -r requirements_echo.txt
 -r requirements_mri.txt
-gradio>=6.0
+gradio>=6,<7

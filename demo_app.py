@@ -2,7 +2,7 @@
 
     python demo_app.py            # -> http://127.0.0.1:7860
 
-4 tabs: X-ray, Echocardiogram, MRI, Fusion. Upload a file, get a live prediction
+The app opens with recorded examples. In the four live tabs, upload a file for a prediction
 from the frozen Phase 1-3 encoders + their trained heads, and (tab 4) the Phase 4
 fusion pathway. All inference runs on CPU (~1-3 s per prediction).
 
@@ -12,9 +12,11 @@ three source datasets has more than one modality.
 """
 from __future__ import annotations
 
+import csv
 import os
 import re
 import traceback
+from pathlib import Path
 
 import gradio as gr
 
@@ -27,12 +29,73 @@ MRI_LONG = {
     "DCM": "dilated cardiomyopathy", "HCM": "hypertrophic cardiomyopathy",
     "MINF": "prior myocardial infarction", "NOR": "normal", "RV": "abnormal right ventricle",
 }
+PROJECT_ROOT = Path(__file__).resolve().parent
 CKPT = {
-    "xray": "outputs/checkpoints/densenet121_best.pt",
-    "echo": "outputs/checkpoints/echo/echo_cnn_lstm_best.pt",
-    "mri": "outputs/checkpoints/mri/mri_resnet18_bilstm_best.pt",
-    "fusion": "outputs/checkpoints/fusion/fusion_best.pt",
+    "xray": Path("outputs/checkpoints/densenet121_best.pt"),
+    "echo": Path("outputs/checkpoints/echo/echo_cnn_lstm_best.pt"),
+    "mri": Path("outputs/checkpoints/mri/mri_resnet18_bilstm_best.pt"),
+    "fusion": Path("outputs/checkpoints/fusion/fusion_best.pt"),
 }
+
+
+def _recorded_examples():
+    logs = PROJECT_ROOT / "outputs" / "logs"
+    samples = PROJECT_ROOT / "demo_samples"
+    examples = [
+        ("X-ray", "test_predictions.csv", "Image Index",
+         ("score_Cardiomegaly", "score_Effusion"), XRAY_CLASSES,
+         {path.name.split("__", 1)[1] for path in (samples / "xray").glob("*__*.png")}),
+        ("Echocardiogram", "echo/test_predictions.csv", "FileName",
+         ("prob_0_Reduced", "prob_1_MildlyReduced", "prob_2_Normal"), ECHO_CLASSES,
+         {path.stem.split("__", 1)[1] for path in (samples / "echo").glob("*__*.avi")}),
+        ("MRI", "mri/test_predictions.csv", "patient_id",
+         tuple(f"prob_{index}_{label}" for index, label in enumerate(MRI_CLASSES)), MRI_CLASSES,
+         {path.name.split("__", 1)[1] for path in (samples / "mri").glob("*__patient*") if path.is_dir()}),
+    ]
+    rows = []
+    for modality, filename, id_column, score_columns, labels, sample_ids in examples:
+        with (logs / filename).open(newline="", encoding="utf-8") as source:
+            for row in csv.DictReader(source):
+                if row[id_column] in sample_ids:
+                    scores = ", ".join(
+                        f"{label} {float(row[column]):.1%}"
+                        for label, column in zip(labels, score_columns)
+                    )
+                    rows.append(f"| {modality} | `{row[id_column]}` | {scores} |")
+    with (logs / "fusion" / "SYNTHETIC_demo_predictions.csv").open(
+        newline="", encoding="utf-8"
+    ) as source:
+        fusion = [
+            f"| {row['synthetic_id']} | {float(row['xray_P_Cardiomegaly']):.1%}, "
+            f"{float(row['xray_P_Effusion']):.1%} | {row['echo_pred']} | {row['mri_pred']} |"
+            for row in csv.DictReader(source)
+        ]
+    return "\n".join([
+        "These outputs were saved during evaluation for the sample scans in "
+        "`demo_samples/`. Viewing them requires no model checkpoints.", "",
+        "| Modality | Sample ID | Recorded scores |",
+        "| --- | --- | --- |", *rows, "",
+        "### Recorded synthetic fusion runs", "",
+        "Each run combines scans from three unrelated people.", "",
+        "| Run | Cardiomegaly, Effusion | Echo class | MRI class |",
+        "| --- | --- | --- | --- |", *fusion,
+    ])
+
+
+class MissingCheckpointError(RuntimeError):
+    pass
+
+
+def _check_checkpoints(key):
+    required = CKPT if key == "fusion" else (key,)
+    missing = [CKPT[name] for name in required if not (PROJECT_ROOT / CKPT[name]).is_file()]
+    if missing:
+        paths = ", ".join(f"`{path.as_posix()}`" for path in missing)
+        raise MissingCheckpointError(
+            f"Live inference requires trained checkpoint files. Missing {paths}. "
+            "See DEMO_GUIDE.md for setup, or open Recorded examples."
+        )
+
 
 # --------------------------------------------------------------------------- #
 # Look & feel — a deliberate clinical palette, two typefaces, flat surfaces.
@@ -127,35 +190,39 @@ def _device():
 def _load(key: str):
     if key in _CACHE:
         return _CACHE[key]
+    _check_checkpoints(key)
     import torch
 
     dev = _device()
     if key == "xray":
         from src.model import build_model
         m = build_model(num_classes=2, pretrained=False)
-        m.load_state_dict(torch.load(CKPT["xray"], map_location=dev)["model_state"])
+        m.load_state_dict(torch.load(PROJECT_ROOT / CKPT["xray"], map_location=dev)["model_state"])
+        metadata = {}
     elif key == "echo":
         from src.echo_model import build_echo_model
         m = build_echo_model(num_classes=3, pretrained=False)
-        m.load_state_dict(torch.load(CKPT["echo"], map_location=dev)["model_state"])
+        metadata = torch.load(PROJECT_ROOT / CKPT["echo"], map_location=dev)
+        m.load_state_dict(metadata["model_state"])
     elif key == "mri":
         from src.mri_model import build_mri_model
         m = build_mri_model(num_classes=5, pretrained=False)
-        m.load_state_dict(torch.load(CKPT["mri"], map_location=dev)["model_state"])
+        metadata = torch.load(PROJECT_ROOT / CKPT["mri"], map_location=dev)
+        m.load_state_dict(metadata["model_state"])
     elif key == "fusion":
         from src.fusion_model import FusionModel
         from src.load_encoders import load_all_encoders
         bundles = load_all_encoders(dev, freeze=True)
         fm = FusionModel().to(dev)
-        fm.load_state_dict(torch.load(CKPT["fusion"], map_location=dev)["model_state"])
+        fm.load_state_dict(torch.load(PROJECT_ROOT / CKPT["fusion"], map_location=dev)["model_state"])
         fm.eval()
         _CACHE[key] = (bundles, fm)
         return _CACHE[key]
     else:
         raise KeyError(key)
     m.to(dev).eval()
-    _CACHE[key] = m
-    return m
+    _CACHE[key] = (m, _checkpoint_norm(metadata))
+    return _CACHE[key]
 
 
 # --------------------------------------------------------------------------- #
@@ -171,11 +238,16 @@ def _prep_xray(path):
     return build_transforms(train=False, image_size=224)(image=img)["image"].unsqueeze(0)
 
 
-def _prep_echo(path):
+def _checkpoint_norm(metadata):
+    mean, std = metadata.get("norm_mean"), metadata.get("norm_std")
+    return (mean, std) if mean is not None and std is not None else None
+
+
+def _prep_echo(path, norm):
     from src.echo_dataset import apply_clip, build_transforms, load_norm_stats, read_clip
 
     frames = read_clip(str(path), 16)
-    mean, std = load_norm_stats()
+    mean, std = norm if norm is not None else load_norm_stats()
     return apply_clip(build_transforms(False, 112, mean, std), frames).unsqueeze(0)
 
 
@@ -196,7 +268,7 @@ def _resolve_ed_es(files):
     return vols[0], vols[-1]
 
 
-def _prep_mri(files):
+def _prep_mri(files, norm):
     import numpy as np
     import torch
 
@@ -204,7 +276,9 @@ def _prep_mri(files):
     from src.mri_dataset import load_norm_stats, preprocess_pair
 
     ed, es = _resolve_ed_es(files)
-    x = preprocess_pair(ed, es, MriRunConfig(), train=False, norm=load_norm_stats())
+    mean, std = norm if norm is not None else load_norm_stats()
+    stats = (np.asarray(mean, dtype=np.float32), np.asarray(std, dtype=np.float32))
+    x = preprocess_pair(ed, es, MriRunConfig(), train=False, norm=stats)
     return torch.from_numpy(np.asarray(x)).unsqueeze(0), os.path.basename(ed), os.path.basename(es)
 
 
@@ -212,37 +286,34 @@ def _prep_mri(files):
 # Predict
 # --------------------------------------------------------------------------- #
 def _predict_xray(path):
+    m, _ = _load("xray")
     import torch
-
-    m = _load("xray")
     with torch.no_grad():
         p = torch.sigmoid(m(_prep_xray(path)))[0].tolist()
     return {XRAY_CLASSES[0]: p[0], XRAY_CLASSES[1]: p[1]}
 
 
 def _predict_echo(path):
+    m, norm = _load("echo")
     import torch
-
-    m = _load("echo")
     with torch.no_grad():
-        p = torch.softmax(m(_prep_echo(path)).float(), 1)[0].tolist()
+        p = torch.softmax(m(_prep_echo(path, norm)).float(), 1)[0].tolist()
     return dict(zip(ECHO_CLASSES, p))
 
 
 def _predict_mri(files):
+    m, norm = _load("mri")
     import torch
-
-    m = _load("mri")
-    x, ed_name, es_name = _prep_mri(files)
+    x, ed_name, es_name = _prep_mri(files, norm)
     with torch.no_grad():
         p = torch.softmax(m(x).float(), 1)[0].tolist()
     return dict(zip(MRI_CLASSES, p)), ed_name, es_name
 
 
 def _predict_fusion(xray_path, echo_path, mri_files):
+    bundles, fm = _load("fusion")
     import torch
 
-    bundles, fm = _load("fusion")
     dev = _device()
     embeds = [None, None, None]
     present = []
@@ -250,10 +321,11 @@ def _predict_fusion(xray_path, echo_path, mri_files):
         embeds[0] = bundles["xray"].encoder(_prep_xray(xray_path).to(dev))
         present.append("xray")
     if echo_path:
-        embeds[1] = bundles["echo"].encoder(_prep_echo(echo_path).to(dev))
+        echo = bundles["echo"]
+        embeds[1] = echo.encoder(_prep_echo(echo_path, _checkpoint_norm(echo.ckpt_meta)).to(dev))
         present.append("echo")
     if mri_files:
-        x, _, _ = _prep_mri(mri_files)
+        x, _, _ = _prep_mri(mri_files, _checkpoint_norm(bundles["mri"].ckpt_meta))
         embeds[2] = bundles["mri"].encoder(x.to(dev))
         present.append("mri")
     mask = fm.mask_for(present, 1, dev)
@@ -278,6 +350,8 @@ def run_xray(image_path):
         return {}, _err("Upload a chest X-ray image (PNG or JPEG) to begin.")
     try:
         p = _predict_xray(image_path)
+    except MissingCheckpointError as e:
+        return {}, _err(str(e))
     except Exception as e:
         traceback.print_exc()
         return {}, _err(f"That file could not be read as a chest X-ray. ({type(e).__name__})")
@@ -303,6 +377,8 @@ def run_echo(video_path):
         return {}, _err("Upload an echocardiogram video (AVI) to begin.")
     try:
         p = _predict_echo(video_path)
+    except MissingCheckpointError as e:
+        return {}, _err(str(e))
     except Exception as e:
         traceback.print_exc()
         return {}, _err(f"That file could not be read as an echo video. ({type(e).__name__})")
@@ -325,6 +401,8 @@ def run_mri(files):
     try:
         p, ed_name, es_name = _predict_mri(files)
     except ValueError as e:
+        return {}, _err(str(e))
+    except MissingCheckpointError as e:
         return {}, _err(str(e))
     except Exception as e:
         traceback.print_exc()
@@ -349,7 +427,7 @@ def run_fusion(xray_path, echo_path, mri_files):
         return "", _err("Upload at least one modality. Any one, two, or all three works."), {}, {}, {}, ""
     try:
         present, xr, ec, mr = _predict_fusion(xray_path, echo_path, mri_files)
-    except ValueError as e:
+    except (MissingCheckpointError, ValueError) as e:
         return "", _err(str(e)), {}, {}, {}, ""
     except Exception as e:
         traceback.print_exc()
@@ -392,7 +470,7 @@ HEADER = (
     "<h1 class='app-title'>Multi-Modal Cardiac Condition Detection"
     "<span class='rule'></span></h1>"
     "<p class='app-sub'>Three imaging modalities, three frozen encoders, one late-fusion "
-    "model. A capstone demonstration: upload a file in any tab for a live prediction.</p>"
+    "model. View recorded examples or run live predictions with trained checkpoints.</p>"
     "</div>"
 )
 FOOTER = (
@@ -408,6 +486,9 @@ def build_app() -> gr.Blocks:
         gr.HTML(HEADER)
 
         with gr.Tabs():
+            with gr.Tab("Recorded examples"):
+                gr.Markdown(_recorded_examples())
+
             with gr.Tab("X-ray"):
                 gr.Markdown("### Cardiomegaly and effusion — NIH ChestX-ray14")
                 with gr.Row(equal_height=False):
@@ -472,5 +553,5 @@ def build_app() -> gr.Blocks:
 
 if __name__ == "__main__":
     build_app().queue().launch(
-        server_name="127.0.0.1", server_port=7860, show_error=True, theme=THEME, css=CSS,
+        server_name="127.0.0.1", show_error=True, theme=THEME, css=CSS,
     )

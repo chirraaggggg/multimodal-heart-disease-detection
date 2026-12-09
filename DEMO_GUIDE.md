@@ -2,23 +2,41 @@
 
 Quick reference for the live capstone presentation.
 
-## Launch
+## Launch the recorded demo
+
+From the repository root, create and activate a virtual environment
+(`.venv/Scripts/activate` on Windows), then run:
 
 ```bash
-cd Capstone
-. .venv/bin/activate          # or: source .venv/bin/activate
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install "gradio>=6,<7"
 python demo_app.py
 ```
 
-Opens on **http://127.0.0.1:7860**. First prediction in each tab takes ~2–3 s
-(loads that checkpoint once); every prediction after is < 1 s. **CPU only** — no
-GPU needed, nothing to configure. Leave the terminal running; `Ctrl-C` to stop.
+Open the local URL printed in the terminal. The **Recorded examples** tab
+shows scores from the checked-in evaluation CSVs and previously recorded
+synthetic fusion runs. It requires only Gradio and works in a fresh clone.
 
-**Pre-flight (do this before the audience is watching):** open the app, click
-through all four tabs once with the sample files so every checkpoint is warm.
+## Enable live predictions
 
-Sample files are in `demo_samples/` — see `demo_samples/README.md` for each
-file's true label and expected output.
+Install the inference dependencies with
+`python -m pip install -r requirements_demo.txt`. Install FFmpeg and make
+`ffmpeg` available on your PATH for AVI preview and conversion in Gradio.
+
+Copy the trained checkpoint for each live tab into the corresponding location
+under the repository root. To regenerate the files, follow the training steps in
+the [README](README.md#7-reproduce) using the original datasets.
+
+| Live tab | Required checkpoint |
+| --- | --- |
+| X-ray | `outputs/checkpoints/densenet121_best.pt` |
+| Echocardiogram | `outputs/checkpoints/echo/echo_cnn_lstm_best.pt` |
+| MRI | `outputs/checkpoints/mri/mri_resnet18_bilstm_best.pt` |
+| Fusion | `outputs/checkpoints/fusion/fusion_best.pt` and all three encoder checkpoints above |
+
+Start the app with `python demo_app.py`. Inference runs on CPU. Use the scans
+listed in [demo_samples/README.md](demo_samples/README.md) to exercise each tab.
 
 ---
 
@@ -127,8 +145,7 @@ a fusion layer → three task-specific heads. Handles **any subset** of modaliti
   crash. Just pick a `demo_samples/` file and retry.
 - **MRI tab error "Need 2 volume files"** → you uploaded one file, or included a
   `_gt` mask. Upload exactly the two `_frameNN.nii.gz` files from one folder.
-- **Port 7860 in use** → `python demo_app.py` after `pkill -f demo_app` (or edit
-  `server_port` at the bottom of `demo_app.py`).
-- **App won't start** → check the three encoder checkpoints exist under
-  `outputs/checkpoints/{,echo/,mri/,fusion/}`; they are git-ignored (large), so
-  a fresh clone needs them copied in or regenerated.
+- **Port 7860 in use** → use the local URL Gradio prints. You can set
+  `GRADIO_SERVER_PORT` to select a specific free port.
+- **Missing checkpoint message** → copy the files listed by the tab into
+  the repository, or use Recorded examples.
